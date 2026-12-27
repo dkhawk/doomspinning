@@ -1,0 +1,16 @@
+# Copyrighted game data (never commit)
+wads/
+
+# Upstream Woof! source clone & build tree (custom commits live in patches/)
+woof/
+
+# Compiled binaries & installed runtime assets
+engine/
+tools/bike_sensor
+tools/bike_calibrator
+tools/controller_calibrator
+*.o
+*.log
+
+# macOS clutter
+.DS_Store

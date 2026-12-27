@@ -1,0 +1,1808 @@
+From 3fcf8c79bc089c1e6572062fb60faaca28190dcd Mon Sep 17 00:00:00 2001
+From: Dale Hawkins <dkhawk@gmail.com>
+Date: Sun, 27 Dec 2026 14:57:51 -0700
+Subject: [PATCH 2/2] Add Garmin Speed Sensor 2 bike gameplay mode, HUD bar,
+ and menus
+
+- Add g_bike.c/h UDP RPM listener with calibrated L1-L4 thresholds, hysteresis, and 500ms coast grace
+- Add startup Play Mode selector (Regular Doom / Bike Mode / Bike Settings) and Options -> Bike Mode settings menu
+- Add 1-button pedal mode cycling (gamepad X / keyboard B): MOVE -> HEAL -> ARMOR -> AMMO
+- Add movement speed scaling (true crawl below L2, optional freeze), Sprint Bank (L3+ charge, L1-L2 auto boost), and Sprint Surge bonus goal (L4 fill, L3 hold)
+- Add bike rapid-fire throttling on Chaingun and Plasma Rifle (G_BikeFireDelayTics)
+- Use per-10-seconds regen keys with L3+ minimum tier and tuned slower defaults
+- Draw single-row top gauge strip (SPD/SPR/BON + status) and offset status messages below it
+- Restore Save/Load menu border to original 24-tile width while keeping auto-fit text and newest-save highlight
+---
+ src/CMakeLists.txt |    1 +
+ src/d_main.c       |    7 +
+ src/g_bike.c       | 1214 ++++++++++++++++++++++++++++++++++++++++++++
+ src/g_bike.h       |   31 ++
+ src/g_game.c       |   13 +
+ src/mn_menu.c      |  196 ++++++-
+ src/mn_menu.h      |    1 +
+ src/p_pspr.c       |   11 +
+ src/p_user.c       |   21 +-
+ src/st_stuff.c     |    8 +-
+ 10 files changed, 1477 insertions(+), 26 deletions(-)
+ create mode 100644 src/g_bike.c
+ create mode 100644 src/g_bike.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index df808f63..4106cbf6 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -52,6 +52,7 @@ set(WOOF_SOURCES
+     dsdh_states.c
+     f_finale.c             f_finale.h
+     f_wipe.c               f_wipe.h
++    g_bike.c               g_bike.h
+     g_compatibility.c      g_compatibility.h
+     g_game.c               g_game.h
+     g_input.c              g_input.h
+diff --git a/src/d_main.c b/src/d_main.c
+index a7327bbe..67c2c436 100644
+--- a/src/d_main.c
++++ b/src/d_main.c
+@@ -49,6 +49,7 @@
+ #include "f_finale.h"
+ #include "f_wipe.h"
+ #include "g_compatibility.h"
++#include "g_bike.h"
+ #include "g_game.h"
+ #include "i_endoom.h"
+ #include "i_exit.h"
+@@ -348,7 +349,10 @@ void D_Display (void)
+     }
+ 
+   if (gamestate == GS_LEVEL && gametic)
++  {
+     ST_Drawer();
++    G_BikeDrawer();
++  }
+ 
+   if (wi_overlay)
+     WI_drawOverlayStats();
+@@ -2456,7 +2460,10 @@ void D_DoomMain(void)
+ 	  }
+ 	}
+       else
++      {
+ 	D_StartTitle();                 // start up intro loop
++	MN_ShowStartupModeMenu();
++      }
+     }
+ 
+   // killough 12/98: inlined D_DoomLoop
+diff --git a/src/g_bike.c b/src/g_bike.c
+new file mode 100644
+index 00000000..f7b20ab9
+--- /dev/null
++++ b/src/g_bike.c
+@@ -0,0 +1,1214 @@
++//
++//  Stationary bike speed sensor gameplay integration
++//
++//  Listens non-blockingly on a local UDP port for "RPM <float>\n" packets
++//  from tools/bike_sensor (or tools/bike_calibrator).
++//
++//  Distinct 1-button pedaling modes (cycle with gamepad X or keyboard B):
++//    MOVE  - Pedaling controls movement speed & charges/uses Sprint Bank
++//    HEAL  - Hide in cover; pedal L2+ to regen health (slow crawl movement)
++//    ARMOR - Hide in cover; pedal L2+ to regen armor (slow crawl movement)
++//    AMMO  - Hide in cover; pedal L2+ to regen ammo (slow crawl movement)
++//    AUTO  - Optional smart regen (selectable in Bike Settings)
++//
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if !defined(_WIN32)
++#  include <arpa/inet.h>
++#  include <fcntl.h>
++#  include <netinet/in.h>
++#  include <sys/socket.h>
++#  include <unistd.h>
++#endif
++
++#include "g_bike.h"
++
++#include "d_items.h"
++#include "d_player.h"
++#include "deh_misc.h"
++#include "doomdef.h"
++#include "doomstat.h"
++#include "i_printf.h"
++#include "i_timer.h"
++#include "m_config.h"
++#include "m_misc.h"
++#include "mn_menu.h"
++#include "p_mobj.h"
++#include "s_sound.h"
++#include "sounds.h"
++#include "v_video.h"
++
++enum
++{
++    BIKE_SPEED_OFF = 0,
++    BIKE_SPEED_CRAWL,
++    BIKE_SPEED_FREEZE,
++    NUM_BIKE_SPEED_MODES
++};
++
++enum
++{
++    BIKE_RUN_L2 = 0,
++    BIKE_RUN_L3,
++    NUM_BIKE_RUN_TIERS
++};
++
++// Pedaling role ("what pedaling does right now")
++enum
++{
++    BIKE_TARGET_MOVE = 0,
++    BIKE_TARGET_HEALTH,
++    BIKE_TARGET_ARMOR,
++    BIKE_TARGET_AMMO,
++    BIKE_TARGET_AUTO,
++    NUM_BIKE_TARGETS
++};
++
++enum
++{
++    BIKE_PAYOUT_OVERCHARGE = 0,
++    BIKE_PAYOUT_AMMO_HP,
++    BIKE_PAYOUT_EVERYTHING,
++    NUM_BIKE_PAYOUTS
++};
++
++enum
++{
++    BIKE_OPT_MODE = 0,
++    BIKE_OPT_SPEED_LIMIT,
++    BIKE_OPT_RUN_TIER,
++    BIKE_OPT_SPRINT_BANK,
++    BIKE_OPT_FIRE_LIMIT,
++    BIKE_OPT_TARGET,
++    BIKE_OPT_BONUS_TIME,
++    BIKE_OPT_BONUS_PAYOUT,
++    BIKE_OPT_HUD,
++    NUM_BIKE_OPTIONS
++};
++
++// Persisted configuration (woof.cfg)
++static boolean bike_mode;
++static boolean bike_hud;
++static boolean bike_hud_messages;
++static int bike_udp_port;
++static int bike_timeout_sec;
++
++static int bike_speed_limit;
++static int bike_run_tier;
++static int bike_regen_min_tier;
++static boolean bike_sprint_bank;
++static int bike_sprint_bank_sec;
++static boolean bike_fire_rate_limit;
++static int bike_target;
++static boolean bike_health_regen;
++static boolean bike_armor_regen;
++static boolean bike_ammo_regen;
++static int bike_bonus_sec;
++static int bike_bonus_payout;
++
++// Calibrated wheel RPM thresholds + hysteresis + short grace buffer
++static int bike_rpm_tier1;
++static int bike_rpm_tier2;
++static int bike_rpm_tier3;
++static int bike_rpm_tier4;
++static int bike_rpm_hysteresis;
++static int bike_grace_ms;
++
++// Steady recharge rates at Level 2 / 3 / 4 (units per 10 seconds for fine tuning)
++static int bike_l2_hp_per10s;
++static int bike_l3_hp_per10s;
++static int bike_l4_hp_per10s;
++static int bike_l2_armor_per10s;
++static int bike_l3_armor_per10s;
++static int bike_l4_armor_per10s;
++static int bike_l2_ammo_per10s;
++static int bike_l3_ammo_per10s;
++static int bike_l4_ammo_per10s;
++
++// Runtime socket state
++#if !defined(_WIN32)
++static int bike_fd = -1;
++static int bike_bound_port = -1;
++static boolean bike_bind_failed = false;
++#endif
++
++// Live effort state
++static double current_rpm = 0.0;
++static int last_packet_ms = 0;
++static boolean has_packet = false;
++
++static int raw_tier = 0;
++static int effective_tier = 0;
++static int grace_until_ms = 0;
++
++// Recharge accumulators
++static double hp_accum = 0.0;
++static double armor_accum = 0.0;
++static double ammo_accum[NUMAMMO];
++
++// Bonus goal & sprint bank state
++static double bonus_progress = 0.0;
++static int bonus_flash_tics = 0;
++static double sprint_bank = 0.0;
++static boolean sprint_active = false;
++
++// Live rate shown in compact HUD (in tenths/sec; 0 when not actively charging)
++static int active_rate_tenths = 0;
++static boolean active_rate_is_pct = false;
++
++void G_BindBikeVariables(void)
++{
++    M_BindBool("bike_mode", &bike_mode, NULL, false, ss_none, wad_no,
++               "Enable stationary bike sensor gameplay mode");
++    M_BindBool("bike_hud", &bike_hud, NULL, true, ss_none, wad_no,
++               "Show compact bike HUD indicator during gameplay");
++    M_BindBool("bike_hud_messages", &bike_hud_messages, NULL, true, ss_none,
++               wad_no, "Show HUD messages when switching bike mode or bonus");
++    M_BindNum("bike_udp_port", &bike_udp_port, NULL, 47291, 1024, 65535,
++              ss_none, wad_no, "Local UDP port for bike sensor RPM packets");
++    M_BindNum("bike_timeout_sec", &bike_timeout_sec, NULL, 3, 1, 15, ss_none,
++              wad_no, "Seconds without UDP packets before RPM resets to 0");
++
++    M_BindNum("bike_speed_limit", &bike_speed_limit, NULL, BIKE_SPEED_CRAWL,
++              0, NUM_BIKE_SPEED_MODES - 1, ss_none, wad_no,
++              "Below Level 1 movement limit (0=Off, 1=Crawl 10%, 2=Freeze 0%)");
++    M_BindNum("bike_run_tier", &bike_run_tier, NULL, BIKE_RUN_L2, 0,
++              NUM_BIKE_RUN_TIERS - 1, ss_none, wad_no,
++              "Tier required for full Doom run speed (0=Level 2, 1=Level 3)");
++    M_BindNum("bike_regen_min_tier", &bike_regen_min_tier, NULL, 3, 1, 4,
++              ss_none, wad_no,
++              "Minimum pedaling tier required to regenerate (default: Level 3)");
++    M_BindBool("bike_sprint_bank", &bike_sprint_bank, NULL, true, ss_none,
++               wad_no, "Allow banking sprint energy at Level 3+ in MOVE mode");
++    M_BindNum("bike_sprint_bank_sec", &bike_sprint_bank_sec, NULL, 6, 2, 20,
++              ss_none, wad_no, "Maximum seconds of banked sprint energy");
++    M_BindBool("bike_fire_rate_limit", &bike_fire_rate_limit, NULL, true,
++               ss_none, wad_no,
++               "Throttle chaingun/plasma fire rate based on pedaling tier");
++    M_BindNum("bike_target", &bike_target, NULL, BIKE_TARGET_MOVE, 0,
++              NUM_BIKE_TARGETS - 1, ss_none, wad_no,
++              "Pedal mode (0=Move, 1=Heal, 2=Armor, 3=Ammo, 4=Auto)");
++    M_BindBool("bike_health_regen", &bike_health_regen, NULL, true, ss_none,
++               wad_no, "Allow bike pedaling to recharge health");
++    M_BindBool("bike_armor_regen", &bike_armor_regen, NULL, true, ss_none,
++               wad_no, "Allow bike pedaling to recharge armor");
++    M_BindBool("bike_ammo_regen", &bike_ammo_regen, NULL, true, ss_none,
++               wad_no, "Allow bike pedaling to recharge ammo");
++    M_BindNum("bike_bonus_sec", &bike_bonus_sec, NULL, 30, 10, 120, ss_none,
++              wad_no, "Seconds at Level 4 sprint required for bonus payout");
++    M_BindNum("bike_bonus_payout", &bike_bonus_payout, NULL,
++              BIKE_PAYOUT_EVERYTHING, 0, NUM_BIKE_PAYOUTS - 1, ss_none, wad_no,
++              "Sprint bonus reward (0=Overcharge 200%, 1=Ammo+HP, 2=Everything)");
++
++    M_BindNum("bike_rpm_tier1", &bike_rpm_tier1, NULL, 87, 1, 500, ss_none,
++              wad_no, "Bike RPM threshold for Level 1 (easy)");
++    M_BindNum("bike_rpm_tier2", &bike_rpm_tier2, NULL, 131, 1, 500, ss_none,
++              wad_no, "Bike RPM threshold for Level 2 (faster)");
++    M_BindNum("bike_rpm_tier3", &bike_rpm_tier3, NULL, 166, 1, 500, ss_none,
++              wad_no, "Bike RPM threshold for Level 3 (aggressive)");
++    M_BindNum("bike_rpm_tier4", &bike_rpm_tier4, NULL, 215, 1, 500, ss_none,
++              wad_no, "Bike RPM threshold for Level 4 (sprint)");
++    M_BindNum("bike_rpm_hysteresis", &bike_rpm_hysteresis, NULL, 5, 0, 30,
++              ss_none, wad_no, "RPM drop band below threshold to avoid flicker");
++    M_BindNum("bike_grace_ms", &bike_grace_ms, NULL, 500, 0, 5000, ss_none,
++              wad_no, "Milliseconds of grace when dropping effort tier");
++
++    M_BindNum("bike_l2_hp_per10s", &bike_l2_hp_per10s, NULL, 2, 0, 500,
++              ss_none, wad_no, "Level 2 health regen per 10 seconds");
++    M_BindNum("bike_l3_hp_per10s", &bike_l3_hp_per10s, NULL, 4, 0, 500,
++              ss_none, wad_no, "Level 3 health regen per 10 seconds");
++    M_BindNum("bike_l4_hp_per10s", &bike_l4_hp_per10s, NULL, 12, 0, 500,
++              ss_none, wad_no, "Level 4 health regen per 10 seconds");
++
++    M_BindNum("bike_l2_armor_per10s", &bike_l2_armor_per10s, NULL, 2, 0, 500,
++              ss_none, wad_no, "Level 2 armor regen per 10 seconds");
++    M_BindNum("bike_l3_armor_per10s", &bike_l3_armor_per10s, NULL, 3, 0, 500,
++              ss_none, wad_no, "Level 3 armor regen per 10 seconds");
++    M_BindNum("bike_l4_armor_per10s", &bike_l4_armor_per10s, NULL, 10, 0, 500,
++              ss_none, wad_no, "Level 4 armor regen per 10 seconds");
++
++    M_BindNum("bike_l2_ammo_per10s", &bike_l2_ammo_per10s, NULL, 2, 0, 500,
++              ss_none, wad_no, "Level 2 ammo regen (% of maxammo per 10 seconds)");
++    M_BindNum("bike_l3_ammo_per10s", &bike_l3_ammo_per10s, NULL, 3, 0, 500,
++              ss_none, wad_no, "Level 3 ammo regen (% of maxammo per 10 seconds)");
++    M_BindNum("bike_l4_ammo_per10s", &bike_l4_ammo_per10s, NULL, 10, 0, 500,
++              ss_none, wad_no, "Level 4 ammo regen (% of maxammo per 10 seconds)");
++}
++
++void G_BikeShutdown(void)
++{
++#if !defined(_WIN32)
++    if (bike_fd >= 0)
++    {
++        close(bike_fd);
++        bike_fd = -1;
++        bike_bound_port = -1;
++    }
++    bike_bind_failed = false;
++#endif
++}
++
++static void EnsureSocket(void)
++{
++#if !defined(_WIN32)
++    if (bike_fd >= 0 && bike_bound_port == bike_udp_port)
++    {
++        return;
++    }
++    if (bike_bind_failed && bike_bound_port == bike_udp_port)
++    {
++        return;
++    }
++
++    G_BikeShutdown();
++    bike_bound_port = bike_udp_port;
++
++    int fd = socket(AF_INET, SOCK_DGRAM, 0);
++    if (fd < 0)
++    {
++        I_Printf(VB_WARNING, "G_Bike: socket() failed: %s\n", strerror(errno));
++        bike_bind_failed = true;
++        return;
++    }
++
++    int flags = fcntl(fd, F_GETFL, 0);
++    if (flags >= 0)
++    {
++        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++    }
++
++    struct sockaddr_in addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons((uint16_t)bike_udp_port);
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++
++    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++    {
++        I_Printf(VB_WARNING, "G_Bike: bind(127.0.0.1:%d) failed: %s\n",
++                 bike_udp_port, strerror(errno));
++        close(fd);
++        bike_bind_failed = true;
++        return;
++    }
++
++    bike_fd = fd;
++    I_Printf(VB_INFO, "G_Bike: listening for RPM packets on 127.0.0.1:%d\n",
++             bike_udp_port);
++#endif
++}
++
++static void PollBikePackets(int now_ms)
++{
++#if !defined(_WIN32)
++    if (bike_fd < 0)
++    {
++        return;
++    }
++
++    char buf[128];
++    for (;;)
++    {
++        ssize_t n = recv(bike_fd, buf, sizeof(buf) - 1, 0);
++        if (n <= 0)
++        {
++            break;
++        }
++        buf[n] = '\0';
++
++        double parsed = 0.0;
++        if (sscanf(buf, "RPM %lf", &parsed) == 1
++            || sscanf(buf, "%lf", &parsed) == 1)
++        {
++            if (parsed < 0.0)
++            {
++                parsed = 0.0;
++            }
++            current_rpm = parsed;
++            last_packet_ms = now_ms;
++            has_packet = true;
++        }
++    }
++#endif
++
++    if (has_packet
++        && (uint32_t)(now_ms - last_packet_ms)
++               > (uint32_t)(bike_timeout_sec * 1000))
++    {
++        current_rpm = 0.0;
++        has_packet = false;
++    }
++}
++
++static int ComputeTierWithHysteresis(double rpm, int prev_tier)
++{
++    const int thr[4] = {
++        bike_rpm_tier1, bike_rpm_tier2, bike_rpm_tier3, bike_rpm_tier4
++    };
++    int tier = 0;
++
++    for (int t = 4; t >= 1; t--)
++    {
++        const double entry = (double)thr[t - 1];
++        const double exit_thr = MAX(1.0, entry - (double)bike_rpm_hysteresis);
++        if (prev_tier >= t ? (rpm >= exit_thr) : (rpm >= entry))
++        {
++            tier = t;
++            break;
++        }
++    }
++
++    return tier;
++}
++
++static void ResetAccumulators(void)
++{
++    hp_accum = 0.0;
++    armor_accum = 0.0;
++    for (int i = 0; i < NUMAMMO; i++)
++    {
++        ammo_accum[i] = 0.0;
++    }
++    active_rate_tenths = 0;
++    active_rate_is_pct = false;
++}
++
++static const char *TargetName(int t)
++{
++    switch (t)
++    {
++        case BIKE_TARGET_MOVE:   return "MOVE";
++        case BIKE_TARGET_HEALTH: return "HEAL";
++        case BIKE_TARGET_ARMOR:  return "ARMOR";
++        case BIKE_TARGET_AMMO:   return "AMMO";
++        case BIKE_TARGET_AUTO:   return "AUTO";
++        default:                 return "MOVE";
++    }
++}
++
++static boolean AddHealth(player_t *player, int hp_per10s, int hp_cap_pct,
++                         double scale)
++{
++    const int hp_cap = MIN(hp_cap_pct, deh_max_health_bonus);
++    if (hp_per10s <= 0 || player->health >= hp_cap)
++    {
++        hp_accum = 0.0;
++        return false;
++    }
++
++    hp_accum += ((double)hp_per10s / 10.0 * scale) / (double)TICRATE;
++    if (hp_accum >= 1.0)
++    {
++        int gain = (int)hp_accum;
++        hp_accum -= gain;
++        int next_hp = MIN(hp_cap, player->health + gain);
++        player->health = next_hp;
++        player->mo->health = next_hp;
++    }
++    return true;
++}
++
++static boolean AddArmor(player_t *player, int armor_per10s, int armor_cap_pct,
++                        double scale)
++{
++    const int armor_cap = MIN(armor_cap_pct, deh_max_armor);
++    if (armor_per10s <= 0 || player->armorpoints >= armor_cap)
++    {
++        armor_accum = 0.0;
++        return false;
++    }
++
++    armor_accum += ((double)armor_per10s / 10.0 * scale) / (double)TICRATE;
++    if (armor_accum >= 1.0)
++    {
++        int gain = (int)armor_accum;
++        armor_accum -= gain;
++        int next_ar = MIN(armor_cap, player->armorpoints + gain);
++        player->armorpoints = next_ar;
++        if (next_ar > 100 && player->armortype < 2)
++        {
++            player->armortype = 2;
++        }
++        else if (player->armortype == 0)
++        {
++            player->armortype = deh_green_armor_class;
++        }
++    }
++    return true;
++}
++
++static boolean AddAmmoSlot(player_t *player, int slot, int ammo_per10s,
++                           int ammo_cap_pct, double scale)
++{
++    if (slot < 0 || slot >= NUMAMMO || player->maxammo[slot] <= 0
++        || ammo_per10s <= 0)
++    {
++        return false;
++    }
++
++    const int ammo_cap = (player->maxammo[slot] * ammo_cap_pct) / 100;
++    if (player->ammo[slot] >= ammo_cap)
++    {
++        ammo_accum[slot] = 0.0;
++        return false;
++    }
++
++    ammo_accum[slot] += (((double)player->maxammo[slot] * (double)ammo_per10s
++                          / 1000.0)
++                         * scale)
++                        / (double)TICRATE;
++    if (ammo_accum[slot] >= 1.0)
++    {
++        int gain = (int)ammo_accum[slot];
++        ammo_accum[slot] -= gain;
++        player->ammo[slot] = MIN(ammo_cap, player->ammo[slot] + gain);
++    }
++    return true;
++}
++
++static void TriggerBonusPayout(player_t *player)
++{
++    const char *msg = "SPRINT SURGE!";
++
++    switch (bike_bonus_payout)
++    {
++        case BIKE_PAYOUT_OVERCHARGE:
++            player->health = MAX(player->health, deh_max_health_bonus);
++            player->mo->health = player->health;
++            player->armorpoints = MAX(player->armorpoints, deh_max_armor);
++            player->armortype = 2;
++            msg = "BONUS: 200% HEALTH & ARMOR!";
++            break;
++
++        case BIKE_PAYOUT_AMMO_HP:
++            if (player->health < deh_max_health)
++            {
++                player->health = deh_max_health;
++                player->mo->health = deh_max_health;
++            }
++            for (int a = 0; a < NUMAMMO; a++)
++            {
++                player->ammo[a] = player->maxammo[a];
++            }
++            msg = "BONUS: FULL AMMO & HEALTH!";
++            break;
++
++        case BIKE_PAYOUT_EVERYTHING:
++        default:
++        {
++            int next_hp = MIN(deh_max_health_bonus, player->health + 100);
++            player->health = MAX(player->health, next_hp);
++            player->mo->health = player->health;
++
++            int next_ar = MIN(deh_max_armor, player->armorpoints + 100);
++            player->armorpoints = MAX(player->armorpoints, next_ar);
++            player->armortype = (player->armorpoints > 100)
++                                    ? 2
++                                    : MAX(player->armortype,
++                                          deh_green_armor_class);
++
++            for (int a = 0; a < NUMAMMO; a++)
++            {
++                player->ammo[a] = player->maxammo[a];
++            }
++            msg = "BONUS: +100 HP/ARMOR & MAX AMMO!";
++            break;
++        }
++    }
++
++    bonus_progress = 0.0;
++    bonus_flash_tics = TICRATE * 2;
++    S_StartSound(player->mo, sfx_getpow);
++    if (bike_hud_messages)
++    {
++        displaymsg("%s", msg);
++    }
++}
++
++int G_BikeSpeedPercent(void)
++{
++    if (!bike_mode || bike_speed_limit == BIKE_SPEED_OFF)
++    {
++        return 100;
++    }
++
++    // While hiding to recharge (HEAL / ARMOR / AMMO), keep movement slow
++    if (bike_target != BIKE_TARGET_MOVE && bike_target != BIKE_TARGET_AUTO)
++    {
++        return (bike_speed_limit == BIKE_SPEED_FREEZE) ? 0 : 25;
++    }
++
++    // Sprint Bank only boosts when actively pedaling at least Level 1
++    if (bike_sprint_bank && sprint_active && effective_tier >= 1
++        && effective_tier < 3)
++    {
++        return 120;
++    }
++
++    switch (effective_tier)
++    {
++        case 4:  return 125;
++        case 3:  return (bike_run_tier == BIKE_RUN_L3) ? 100 : 112;
++        case 2:  return (bike_run_tier == BIKE_RUN_L3) ? 65 : 100;
++        case 1:  return 30; // barely pedaling = true slow crawl
++        default: return (bike_speed_limit == BIKE_SPEED_FREEZE) ? 0 : 10;
++    }
++}
++
++int G_BikeFireDelayTics(void)
++{
++    if (!bike_mode || !bike_fire_rate_limit)
++    {
++        return 0;
++    }
++
++    switch (effective_tier)
++    {
++        case 4:  return 0;  // 100% full rapid-fire speed
++        case 3:  return 1;  // ~75-80% speed
++        case 2:  return 3;  // ~50-57% speed
++        case 1:  return 6;  // ~33-40% speed
++        default: return 10; // ~23-29% heavy chug
++    }
++}
++
++void G_BikeCycleTarget(void)
++{
++    // Quick 1-button cycle: MOVE -> HEAL -> ARMOR -> AMMO -> MOVE
++    if (bike_target == BIKE_TARGET_MOVE)
++    {
++        bike_target = BIKE_TARGET_HEALTH;
++    }
++    else if (bike_target == BIKE_TARGET_HEALTH)
++    {
++        bike_target = BIKE_TARGET_ARMOR;
++    }
++    else if (bike_target == BIKE_TARGET_ARMOR)
++    {
++        bike_target = BIKE_TARGET_AMMO;
++    }
++    else
++    {
++        bike_target = BIKE_TARGET_MOVE;
++    }
++
++    ResetAccumulators();
++    sprint_active = false;
++    M_StartSound(sfx_swtchn);
++
++    if (bike_hud_messages)
++    {
++        if (bike_target == BIKE_TARGET_MOVE)
++        {
++            displaymsg("PEDAL MODE: MOVE");
++        }
++        else
++        {
++            displaymsg("PEDAL MODE: %s (L%d+ TO REGEN)",
++                       TargetName(bike_target), bike_regen_min_tier);
++        }
++    }
++}
++
++boolean G_BikeIsEnabled(void)
++{
++    return bike_mode;
++}
++
++void G_BikeSetEnabled(boolean enabled)
++{
++    bike_mode = enabled;
++    if (!enabled)
++    {
++        ResetAccumulators();
++        effective_tier = 0;
++        raw_tier = 0;
++        bonus_progress = 0.0;
++        sprint_bank = 0.0;
++        sprint_active = false;
++    }
++}
++
++double G_BikeGetRpm(void)
++{
++    return current_rpm;
++}
++
++int G_BikeGetTier(void)
++{
++    return effective_tier;
++}
++
++int G_BikeGetNumOptions(void)
++{
++    return NUM_BIKE_OPTIONS;
++}
++
++const char *G_BikeGetOptionLabel(int idx)
++{
++    switch (idx)
++    {
++        case BIKE_OPT_MODE:         return "Bike Mode";
++        case BIKE_OPT_SPEED_LIMIT:  return "Below L1 Move";
++        case BIKE_OPT_RUN_TIER:     return "Run Speed Tier";
++        case BIKE_OPT_SPRINT_BANK:  return "Sprint Bank";
++        case BIKE_OPT_FIRE_LIMIT:   return "Fire Rate Limit";
++        case BIKE_OPT_TARGET:       return "Pedal Mode";
++        case BIKE_OPT_BONUS_TIME:   return "Bonus Goal Time";
++        case BIKE_OPT_BONUS_PAYOUT: return "Bonus Payout";
++        case BIKE_OPT_HUD:          return "HUD Display";
++        default:                    return "";
++    }
++}
++
++const char *G_BikeGetOptionValue(int idx)
++{
++    static char buf[32];
++
++    switch (idx)
++    {
++        case BIKE_OPT_MODE:
++            return bike_mode ? "On (Bike)" : "Off (Regular)";
++        case BIKE_OPT_SPEED_LIMIT:
++            return bike_speed_limit == BIKE_SPEED_OFF   ? "Off (100%)"
++                 : bike_speed_limit == BIKE_SPEED_CRAWL ? "Crawl (10%)"
++                                                        : "Freeze (0%)";
++        case BIKE_OPT_RUN_TIER:
++            M_snprintf(buf, sizeof(buf), "Level %d (%d+)",
++                       bike_run_tier == BIKE_RUN_L3 ? 3 : 2,
++                       bike_run_tier == BIKE_RUN_L3 ? bike_rpm_tier3
++                                                    : bike_rpm_tier2);
++            return buf;
++        case BIKE_OPT_SPRINT_BANK:
++            if (!bike_sprint_bank)
++            {
++                return "Off";
++            }
++            M_snprintf(buf, sizeof(buf), "On (%ds)", bike_sprint_bank_sec);
++            return buf;
++        case BIKE_OPT_FIRE_LIMIT:
++            return bike_fire_rate_limit ? "On" : "Off";
++        case BIKE_OPT_TARGET:
++            return TargetName(bike_target);
++        case BIKE_OPT_BONUS_TIME:
++            M_snprintf(buf, sizeof(buf), "%ds", bike_bonus_sec);
++            return buf;
++        case BIKE_OPT_BONUS_PAYOUT:
++            return bike_bonus_payout == BIKE_PAYOUT_OVERCHARGE ? "Overcharge 200%"
++                 : bike_bonus_payout == BIKE_PAYOUT_AMMO_HP    ? "Ammo + Health"
++                                                               : "Full Everything";
++        case BIKE_OPT_HUD:
++            return bike_hud ? "On" : "Off";
++        default:
++            return "";
++    }
++}
++
++static int StepBonusTime(int cur, int dir)
++{
++    static const int steps[] = {15, 20, 30, 45, 60};
++    const int n = arrlen(steps);
++    int best = 0;
++    for (int i = 0; i < n; i++)
++    {
++        if (abs(steps[i] - cur) < abs(steps[best] - cur))
++        {
++            best = i;
++        }
++    }
++    best = (best + dir + n) % n;
++    return steps[best];
++}
++
++static int StepSprintBank(boolean enabled, int cur, int dir, boolean *out_on)
++{
++    static const int steps[] = {0, 4, 6, 10};
++    const int n = arrlen(steps);
++    int val = enabled ? cur : 0;
++    int best = 0;
++    for (int i = 0; i < n; i++)
++    {
++        if (abs(steps[i] - val) < abs(steps[best] - val))
++        {
++            best = i;
++        }
++    }
++    best = (best + dir + n) % n;
++    *out_on = (steps[best] > 0);
++    return steps[best] > 0 ? steps[best] : cur;
++}
++
++void G_BikeAdjustOption(int idx, int dir)
++{
++    switch (idx)
++    {
++        case BIKE_OPT_MODE:
++            G_BikeSetEnabled(!bike_mode);
++            break;
++        case BIKE_OPT_SPEED_LIMIT:
++            bike_speed_limit = (bike_speed_limit + dir + NUM_BIKE_SPEED_MODES)
++                               % NUM_BIKE_SPEED_MODES;
++            break;
++        case BIKE_OPT_RUN_TIER:
++            bike_run_tier = (bike_run_tier + dir + NUM_BIKE_RUN_TIERS)
++                            % NUM_BIKE_RUN_TIERS;
++            break;
++        case BIKE_OPT_SPRINT_BANK:
++            bike_sprint_bank_sec = StepSprintBank(bike_sprint_bank,
++                                                  bike_sprint_bank_sec, dir,
++                                                  &bike_sprint_bank);
++            if (!bike_sprint_bank)
++            {
++                sprint_bank = 0.0;
++                sprint_active = false;
++            }
++            break;
++        case BIKE_OPT_FIRE_LIMIT:
++            bike_fire_rate_limit = !bike_fire_rate_limit;
++            break;
++        case BIKE_OPT_TARGET:
++            bike_target = (bike_target + dir + NUM_BIKE_TARGETS)
++                          % NUM_BIKE_TARGETS;
++            break;
++        case BIKE_OPT_BONUS_TIME:
++            bike_bonus_sec = StepBonusTime(bike_bonus_sec, dir);
++            break;
++        case BIKE_OPT_BONUS_PAYOUT:
++            bike_bonus_payout = (bike_bonus_payout + dir + NUM_BIKE_PAYOUTS)
++                                % NUM_BIKE_PAYOUTS;
++            break;
++        case BIKE_OPT_HUD:
++            bike_hud = !bike_hud;
++            break;
++        default:
++            break;
++    }
++}
++
++void G_BikeTicker(void)
++{
++    const int now_ms = I_GetTimeMS();
++
++    EnsureSocket();
++    PollBikePackets(now_ms);
++
++    const int new_raw_tier = ComputeTierWithHysteresis(current_rpm, raw_tier);
++    if (new_raw_tier >= raw_tier)
++    {
++        effective_tier = new_raw_tier;
++        grace_until_ms = now_ms + bike_grace_ms;
++    }
++    else if (new_raw_tier >= effective_tier)
++    {
++        effective_tier = new_raw_tier;
++    }
++    else if ((int)(now_ms - grace_until_ms) >= 0)
++    {
++        effective_tier = new_raw_tier;
++    }
++    raw_tier = new_raw_tier;
++
++    if (bonus_flash_tics > 0)
++    {
++        bonus_flash_tics--;
++    }
++
++    if (!bike_mode || gamestate != GS_LEVEL || paused || menuactive || netgame
++        || demoplayback || demorecording)
++    {
++        return;
++    }
++
++    player_t *player = &players[consoleplayer];
++    if (player->playerstate != PST_LIVE || !player->mo)
++    {
++        ResetAccumulators();
++        sprint_active = false;
++        return;
++    }
++
++    // Sprint Bank: only active in MOVE mode.
++    // Charges at Level 3 (+0.6s/s) or Level 4 (+1.2s/s);
++    // drains only when moving at L1-L2 (never hides a <L1 crawl!).
++    if (bike_sprint_bank && bike_sprint_bank_sec > 0
++        && bike_target == BIKE_TARGET_MOVE)
++    {
++        const double max_bank = (double)bike_sprint_bank_sec;
++        const boolean moving = (player->cmd.forwardmove != 0
++                                || player->cmd.sidemove != 0);
++
++        if (effective_tier >= 4)
++        {
++            sprint_bank = MIN(max_bank, sprint_bank + 1.2 / (double)TICRATE);
++            sprint_active = false;
++        }
++        else if (effective_tier == 3)
++        {
++            sprint_bank = MIN(max_bank, sprint_bank + 0.6 / (double)TICRATE);
++            sprint_active = false;
++        }
++        else if (effective_tier >= 1 && moving
++                 && (sprint_active || sprint_bank >= 0.4))
++        {
++            sprint_bank = MAX(0.0, sprint_bank - 1.0 / (double)TICRATE);
++            sprint_active = (sprint_bank > 0.01);
++        }
++        else
++        {
++            sprint_active = false;
++        }
++    }
++    else
++    {
++        sprint_active = false;
++    }
++
++    // Bonus Goal ("Sprint Surge"): fills at L4, holds at L3, slow-drains below L3
++    if (effective_tier >= 4)
++    {
++        bonus_progress += 1.0 / (double)TICRATE;
++        if (bonus_progress >= (double)bike_bonus_sec)
++        {
++            TriggerBonusPayout(player);
++        }
++    }
++    else if (effective_tier < 3 && bonus_progress > 0.0)
++    {
++        bonus_progress = MAX(0.0, bonus_progress - 0.35 / (double)TICRATE);
++    }
++
++    // MOVE mode does not regenerate resources; regen requires bike_regen_min_tier
++    if (bike_target == BIKE_TARGET_MOVE || effective_tier < bike_regen_min_tier)
++    {
++        ResetAccumulators();
++        return;
++    }
++
++    int hp_rate = 0, armor_rate = 0, ammo_rate = 0;
++    int hp_cap_pct = 75, armor_cap_pct = 75, ammo_cap_pct = 75;
++
++    if (effective_tier == 4)
++    {
++        hp_rate = bike_l4_hp_per10s;
++        armor_rate = bike_l4_armor_per10s;
++        ammo_rate = bike_l4_ammo_per10s;
++        hp_cap_pct = 200;
++        armor_cap_pct = 200;
++        ammo_cap_pct = 100;
++    }
++    else if (effective_tier == 3)
++    {
++        hp_rate = bike_l3_hp_per10s;
++        armor_rate = bike_l3_armor_per10s;
++        ammo_rate = bike_l3_ammo_per10s;
++        hp_cap_pct = 100;
++        armor_cap_pct = 100;
++        ammo_cap_pct = 80;
++    }
++    else
++    {
++        hp_rate = bike_l2_hp_per10s;
++        armor_rate = bike_l2_armor_per10s;
++        ammo_rate = bike_l2_ammo_per10s;
++        hp_cap_pct = 75;
++        armor_cap_pct = 75;
++        ammo_cap_pct = 75;
++    }
++
++    const int cur_ammo_type = weaponinfo[player->readyweapon].ammo;
++    active_rate_tenths = 0;
++    active_rate_is_pct = false;
++
++    switch (bike_target)
++    {
++        case BIKE_TARGET_HEALTH:
++            if (bike_health_regen && AddHealth(player, hp_rate, hp_cap_pct, 1.0))
++            {
++                active_rate_tenths = hp_rate;
++            }
++            break;
++
++        case BIKE_TARGET_ARMOR:
++            if (bike_armor_regen
++                && AddArmor(player, armor_rate, armor_cap_pct, 1.0))
++            {
++                active_rate_tenths = armor_rate;
++            }
++            break;
++
++        case BIKE_TARGET_AMMO:
++            if (bike_ammo_regen)
++            {
++                boolean did = false;
++                if (cur_ammo_type != am_noammo)
++                {
++                    did = AddAmmoSlot(player, cur_ammo_type, ammo_rate,
++                                      ammo_cap_pct, 1.0);
++                }
++                if (!did)
++                {
++                    for (int a = 0; a < NUMAMMO; a++)
++                    {
++                        if (AddAmmoSlot(player, a, ammo_rate, ammo_cap_pct,
++                                        1.0))
++                        {
++                            did = true;
++                        }
++                    }
++                }
++                if (did)
++                {
++                    active_rate_tenths = ammo_rate;
++                    active_rate_is_pct = true;
++                }
++            }
++            break;
++
++        case BIKE_TARGET_AUTO:
++        default:
++        {
++            const int hp_low_cap = MIN(75, hp_cap_pct);
++            const int ar_low_cap = MIN(75, armor_cap_pct);
++            if (bike_health_regen && player->health < hp_low_cap
++                && AddHealth(player, hp_rate, hp_cap_pct, 1.0))
++            {
++                active_rate_tenths = hp_rate;
++            }
++            else if (bike_armor_regen && player->armorpoints < ar_low_cap
++                     && AddArmor(player, armor_rate, armor_cap_pct, 1.0))
++            {
++                active_rate_tenths = armor_rate;
++            }
++            else if (bike_ammo_regen && cur_ammo_type != am_noammo
++                     && AddAmmoSlot(player, cur_ammo_type, ammo_rate,
++                                    ammo_cap_pct, 1.0))
++            {
++                active_rate_tenths = ammo_rate;
++                active_rate_is_pct = true;
++            }
++            else
++            {
++                boolean did_ammo = false;
++                if (bike_ammo_regen)
++                {
++                    for (int a = 0; a < NUMAMMO; a++)
++                    {
++                        if (AddAmmoSlot(player, a, ammo_rate, ammo_cap_pct,
++                                        1.0))
++                        {
++                            did_ammo = true;
++                        }
++                    }
++                }
++                if (did_ammo)
++                {
++                    active_rate_tenths = ammo_rate;
++                    active_rate_is_pct = true;
++                }
++                else if (bike_health_regen
++                         && AddHealth(player, hp_rate, hp_cap_pct, 1.0))
++                {
++                    active_rate_tenths = hp_rate;
++                }
++                else if (bike_armor_regen
++                         && AddArmor(player, armor_rate, armor_cap_pct, 1.0))
++                {
++                    active_rate_tenths = armor_rate;
++                }
++            }
++            break;
++        }
++    }
++}
++
++static int TierColorIndex(int tier)
++{
++    switch (tier)
++    {
++        case 4:  return CR_RED;
++        case 3:  return CR_BROWN;
++        case 2:  return CR_GOLD;
++        case 1:  return CR_GREEN;
++        default: return CR_GRAY;
++    }
++}
++
++static int TargetColorIndex(int target)
++{
++    switch (target)
++    {
++        case BIKE_TARGET_HEALTH: return CR_RED;
++        case BIKE_TARGET_ARMOR:  return CR_GREEN;
++        case BIKE_TARGET_AMMO:   return CR_GOLD;
++        case BIKE_TARGET_AUTO:   return CR_BLUE2;
++        default:                 return CR_GRAY;
++    }
++}
++
++#define BIKE_HUD_BAR_HEIGHT 13
++
++int G_BikeHudOffsetY(void)
++{
++    if (!bike_mode || !bike_hud || gamestate != GS_LEVEL || automap_on
++        || menuactive)
++    {
++        return 0;
++    }
++
++    return BIKE_HUD_BAR_HEIGHT;
++}
++
++// Single-row horizontal gauges spread across the top of the screen
++void G_BikeDrawer(void)
++{
++    if (!bike_mode || !bike_hud || gamestate != GS_LEVEL || automap_on
++        || menuactive)
++    {
++        return;
++    }
++
++    const int left_x = -video.deltaw + 4;
++    const int right_x = SCREENWIDTH + video.deltaw - 4;
++    const int total_w = right_x - left_x;
++    const int y = 2;
++    const int bar_y = y + 1;
++    const int bar_h = 5;
++
++    // 4 logical segments: [SPD + 4 blocks]  [SPR + bar]  [BON + bar]  [Status]
++    const int spd_lbl_w = 26;
++    const int seg_w = 12;
++    const int seg_gap = 2;
++    const int spd_bar_w = 4 * seg_w + 3 * seg_gap; // 54
++    const int spd_w = spd_lbl_w + spd_bar_w;       // 80
++
++    const int spr_lbl_w = 26;
++    const int spr_bar_w = 36;
++    const int spr_w = spr_lbl_w + spr_bar_w;       // 62
++
++    const int bon_lbl_w = 27;
++    const int bon_bar_w = 36;
++    const int bon_w = bon_lbl_w + bon_bar_w;       // 63
++
++    // Build right-most status text
++    char line[32];
++    int text_cr;
++    if (bonus_flash_tics > 0)
++    {
++        M_snprintf(line, sizeof(line), "BONUS!");
++        text_cr = CR_GOLD;
++    }
++    else if (bike_target == BIKE_TARGET_MOVE)
++    {
++        if (sprint_active)
++        {
++            M_snprintf(line, sizeof(line), "MOVE %d SPR",
++                       (int)(current_rpm + 0.5));
++            text_cr = CR_GOLD;
++        }
++        else
++        {
++            M_snprintf(line, sizeof(line), "MOVE %d",
++                       (int)(current_rpm + 0.5));
++            text_cr = TierColorIndex(effective_tier);
++        }
++    }
++    else if (active_rate_tenths > 0)
++    {
++        M_snprintf(line, sizeof(line), "%s +%d.%d%s", TargetName(bike_target),
++                   active_rate_tenths / 10, active_rate_tenths % 10,
++                   active_rate_is_pct ? "%" : "/S");
++        text_cr = TargetColorIndex(bike_target);
++    }
++    else if (effective_tier < bike_regen_min_tier)
++    {
++        M_snprintf(line, sizeof(line), "%s NEED L%d", TargetName(bike_target),
++                   bike_regen_min_tier);
++        text_cr = CR_GRAY;
++    }
++    else
++    {
++        M_snprintf(line, sizeof(line), "%s FULL", TargetName(bike_target));
++        text_cr = TargetColorIndex(bike_target);
++    }
++
++    const int status_w = MN_GetPixelWidth(line);
++    const int gap = MAX(6, (total_w - (spd_w + spr_w + bon_w + status_w)) / 3);
++
++    // 1. SPD — 4 separated tier blocks (L1 green, L2 gold, L3 orange, L4 red)
++    const int spd_x = left_x;
++    const int cr_idx = TierColorIndex(effective_tier);
++    MN_DrawString(spd_x, y, cr_idx, "SPD");
++
++    const int seg_colors[4] = {CR_GREEN, CR_GOLD, CR_BROWN, CR_RED};
++    const double seg_bounds[5] = {
++        0.0,
++        (double)bike_rpm_tier1,
++        (double)bike_rpm_tier2,
++        (double)bike_rpm_tier3,
++        (double)bike_rpm_tier4
++    };
++    const int spd_bar_sx = spd_x + spd_lbl_w + video.deltaw;
++    for (int s = 0; s < 4; s++)
++    {
++        const int sx = spd_bar_sx + s * (seg_w + seg_gap);
++        const double lo = seg_bounds[s];
++        const double hi = seg_bounds[s + 1];
++        double frac = (hi > lo) ? (current_rpm - lo) / (hi - lo) : 0.0;
++        frac = CLAMP(frac, 0.0, 1.0);
++
++        V_FillRect(sx, bar_y, seg_w, bar_h, v_darkest_color);
++        const int fill = (int)(frac * seg_w + 0.5);
++        if (fill > 0)
++        {
++            V_FillRect(sx, bar_y, fill, bar_h,
++                       colrngs[seg_colors[s]][v_lightest_color]);
++        }
++    }
++
++    // 2. SPR — Sprint Bank (charges at L3+, burns in MOVE mode)
++    const int spr_x = spd_x + spd_w + gap;
++    const double spr_frac = (bike_sprint_bank && bike_sprint_bank_sec > 0)
++                                ? CLAMP(sprint_bank
++                                            / (double)bike_sprint_bank_sec,
++                                        0.0, 1.0)
++                                : 0.0;
++    const int spr_cr = sprint_active      ? CR_GOLD
++                     : (spr_frac >= 0.99) ? CR_GREEN
++                     : (spr_frac > 0.01)  ? CR_BLUE2
++                                          : CR_GRAY;
++    MN_DrawString(spr_x, y, spr_cr, "SPR");
++    const int spr_bar_sx = spr_x + spr_lbl_w + video.deltaw;
++    V_FillRect(spr_bar_sx, bar_y, spr_bar_w, bar_h, v_darkest_color);
++    if (spr_frac > 0.01)
++    {
++        V_FillRect(spr_bar_sx, bar_y,
++                   MAX(1, (int)(spr_frac * spr_bar_w + 0.5)), bar_h,
++                   colrngs[spr_cr][v_lightest_color]);
++    }
++
++    // 3. BON — Bonus Goal (fills at L4, holds at L3)
++    const int bon_x = spr_x + spr_w + gap;
++    const double bon_frac = (bike_bonus_sec > 0)
++                                ? CLAMP(bonus_progress / (double)bike_bonus_sec,
++                                        0.0, 1.0)
++                                : 0.0;
++    const int bon_cr = (effective_tier >= 4 || bonus_flash_tics > 0) ? CR_GOLD
++                     : (bon_frac > 0.01)                             ? CR_GREEN
++                                                                     : CR_GRAY;
++    MN_DrawString(bon_x, y, bon_cr, "BON");
++    const int bon_bar_sx = bon_x + bon_lbl_w + video.deltaw;
++    V_FillRect(bon_bar_sx, bar_y, bon_bar_w, bar_h, v_darkest_color);
++    if (bon_frac > 0.01)
++    {
++        V_FillRect(bon_bar_sx, bar_y,
++                   MAX(1, (int)(bon_frac * bon_bar_w + 0.5)), bar_h,
++                   colrngs[bon_cr][v_lightest_color]);
++    }
++
++    // 4. Mode / Status right-aligned
++    MN_DrawString(right_x - status_w, y, text_cr, line);
++}
+diff --git a/src/g_bike.h b/src/g_bike.h
+new file mode 100644
+index 00000000..a47a4a3b
+--- /dev/null
++++ b/src/g_bike.h
+@@ -0,0 +1,31 @@
++//
++//  Stationary bike speed sensor gameplay integration
++//
++
++#ifndef __G_BIKE__
++#define __G_BIKE__
++
++#include "doomtype.h"
++
++void G_BindBikeVariables(void);
++void G_BikeTicker(void);
++void G_BikeDrawer(void);
++int G_BikeHudOffsetY(void);
++void G_BikeShutdown(void);
++
++int G_BikeSpeedPercent(void);
++int G_BikeFireDelayTics(void);
++void G_BikeCycleTarget(void);
++
++boolean G_BikeIsEnabled(void);
++void G_BikeSetEnabled(boolean enabled);
++
++int G_BikeGetNumOptions(void);
++const char *G_BikeGetOptionLabel(int idx);
++const char *G_BikeGetOptionValue(int idx);
++void G_BikeAdjustOption(int idx, int dir);
++
++double G_BikeGetRpm(void);
++int G_BikeGetTier(void);
++
++#endif
+diff --git a/src/g_game.c b/src/g_game.c
+index 5c7b696b..b5742bcc 100644
+--- a/src/g_game.c
++++ b/src/g_game.c
+@@ -42,6 +42,7 @@
+ #include "doomstat.h"
+ #include "doomtype.h"
+ #include "f_finale.h"
++#include "g_bike.h"
+ #include "g_game.h"
+ #include "f_wipe.h"
+ #include "g_nextweapon.h"
+@@ -1366,6 +1367,15 @@ boolean G_Responder(event_t* ev)
+     return true;
+   }
+ 
++  if (((ev->type == ev_keydown && ev->data1.i == 'b')
++       || (ev->type == ev_joyb_down && ev->data1.i == GAMEPAD_WEST))
++      && G_BikeIsEnabled() && gamestate == GS_LEVEL && !menuactive && !netgame
++      && !demoplayback && !demorecording)
++  {
++    G_BikeCycleTarget();
++    return true;
++  }
++
+   // allow spy mode changes even during the demo
+   // killough 2/22/98: even during DM demo
+   //
+@@ -3475,6 +3485,8 @@ void G_Ticker(void)
+   // killough 9/29/98: split up switch statement
+   // into pauseable and unpauseable parts.
+ 
++  G_BikeTicker();
++
+   gamestate == GS_LEVEL ? P_Ticker(), ST_Ticker(), AM_Ticker() :
+     paused & 2 ? (void) 0 :
+       gamestate == GS_INTERMISSION ? WI_Ticker() :
+@@ -5461,6 +5473,7 @@ void G_BindGameVariables(void)
+     "Use-button action upon death (0 = Default; 1 = Last Save; 2 = Nothing)");
+   BIND_BOOL_GENERAL(autosave, true,
+     "Auto save at the beginning of a map, after completing the previous one");
++  G_BindBikeVariables();
+ }
+ 
+ void G_BindEnemVariables(void)
+diff --git a/src/mn_menu.c b/src/mn_menu.c
+index 2640dc75..e15b8563 100644
+--- a/src/mn_menu.c
++++ b/src/mn_menu.c
+@@ -35,6 +35,7 @@
+ #include "doomkeys.h"
+ #include "doomstat.h"
+ #include "doomtype.h"
++#include "g_bike.h"
+ #include "g_game.h"
+ #include "g_umapinfo.h"
+ #include "i_exit.h"
+@@ -124,9 +125,6 @@ int bigfont_priority = -1;
+ #define M_Y_AUTOSAVE     26
+ #define M_LOADSAVE_WIDTH (24 * 8 + 8) // [FG] c.f. M_DrawSaveLoadBorder()
+ 
+-static int loadsave_tiles = 24;
+-static int loadsave_width = M_LOADSAVE_WIDTH;
+-
+ static int newestSavePage = -1;
+ static int newestSaveSlot = -1;
+ static boolean newestSaveAuto = false;
+@@ -261,6 +259,13 @@ static void M_StartMessage(const char *string, void (*routine)(int), boolean inp
+ // prototypes added to support Setup Menus and Extended HELP screens
+ 
+ static void M_Setup(int choice);
++static void M_BikeSettings(int choice);
++static void M_BikeOption(int choice);
++static void M_DrawBikeSettings(void);
++static void M_SelectRegularMode(int choice);
++static void M_SelectBikeMode(int choice);
++static void M_BikeSettingsFromStart(int choice);
++static void M_DrawPlayMode(void);
+ 
+ static void M_InitExtendedHelp(void);
+ static void M_ExtHelpNextScreen(int choice);
+@@ -1055,12 +1060,12 @@ static void M_DrawSaveLoadBottomLine(void)
+     }
+     if (savepage < savepage_max)
+     {
+-        MN_DrawString(x + loadsave_width - 24, y, CR_GOLD, "->");
++        MN_DrawString(x + M_LOADSAVE_WIDTH - 24, y, CR_GOLD, "->");
+     }
+ 
+     M_snprintf(pagestr, sizeof(pagestr), "page %d/%d", savepage + 1,
+                savepage_max + 1);
+-    MN_DrawString(x + loadsave_width / 2 - MN_StringWidth(pagestr) / 2, y,
++    MN_DrawString(x + M_LOADSAVE_WIDTH / 2 - MN_StringWidth(pagestr) / 2, y,
+                   CR_GOLD, pagestr);
+ }
+ 
+@@ -1089,7 +1094,7 @@ static void M_DrawSaveLoadBorders(void)
+             (savepage == quickSavePage && i == slot);
+         const boolean is_newest = IsNewestMenuSlot(i);
+         byte *cr2 = is_quicksave ? cr_gold : (is_newest ? cr_green : NULL);
+-        int max_w = loadsave_width - 8;
++        int max_w = M_LOADSAVE_WIDTH - 8;
+         if (saveStringEnter && currentMenu == &SaveDef && i == saveSlot)
+         {
+             max_w -= MN_StringWidth("_");
+@@ -1097,7 +1102,7 @@ static void M_DrawSaveLoadBorders(void)
+         WriteTextCRFit(x, y, max_w, cr2, savegamestrings[i]);
+         if (is_newest)
+         {
+-            MN_DrawString(x + loadsave_width - 3, y,
++            MN_DrawString(x + M_LOADSAVE_WIDTH + 2, y,
+                           is_quicksave ? CR_GOLD : CR_GREEN, "*");
+         }
+     }
+@@ -1133,7 +1138,7 @@ static void M_DrawSaveLoadBorder(int x, int y, byte *cr)
+ 
+     V_DrawPatchTranslated(x - 8, y + 7, V_CachePatchName("M_LSLEFT", PU_CACHE), cr);
+ 
+-    for (i = 0; i < loadsave_tiles; i++)
++    for (i = 0; i < 24; i++)
+     {
+         V_DrawPatchTranslated(x, y + 7, V_CachePatchName("M_LSCNTR", PU_CACHE), cr);
+         x += 8;
+@@ -1480,16 +1485,13 @@ static void M_ReadSaveStrings(void)
+     // [FG] shift savegame descriptions a bit to the right
+     //      to make room for the snapshots on the left
+     const int x = M_X_LOADSAVE + MIN(M_LOADSAVE_WIDTH / 2, video.deltaw);
+-    const int avail = (SCREENWIDTH + video.deltaw) - x - 16;
+-    loadsave_tiles = CLAMP(avail / 8, 24, 40);
+-    loadsave_width = loadsave_tiles * 8 + 8;
+ 
+     M_FindNewestSave();
+ 
+     SaveDef.x = LoadDef.x = QuickLoadDef.x = LoadAutoSaveDef.x = x;
+-    UpdateLoadSaveRects(&SaveDef, x, loadsave_width);
+-    UpdateLoadSaveRects(&LoadDef, x, loadsave_width);
+-    UpdateLoadSaveRects(&LoadAutoSaveDef, x, loadsave_width);
++    UpdateLoadSaveRects(&SaveDef, x, M_LOADSAVE_WIDTH);
++    UpdateLoadSaveRects(&LoadDef, x, M_LOADSAVE_WIDTH);
++    UpdateLoadSaveRects(&LoadAutoSaveDef, x, M_LOADSAVE_WIDTH);
+ 
+     // [FG] fit the snapshots into the resulting space
+     snapshot_width = MIN((video.deltaw + SaveDef.x + 2 * SKULLXOFF) & ~7,
+@@ -1529,7 +1531,7 @@ static void M_DrawSave(void)
+ 
+     if (saveStringEnter)
+     {
+-        const int max_w = loadsave_width - 8;
++        const int max_w = M_LOADSAVE_WIDTH - 8;
+         i = MIN(MN_StringWidth(savegamestrings[saveSlot]),
+                 max_w - MN_StringWidth("_"));
+         byte *cr = (savepage == quickSavePage && itemOn == quickSaveSlot)
+@@ -2207,6 +2209,7 @@ static menuitem_t SetupMenu[] = {
+     {1, "M_AUTO",   MN_Automap,     'a', "Automap",            SETUP_MENU_RECT(4)},
+     {1, "M_WEAP",   MN_Weapons,     'w', "Weapons",            SETUP_MENU_RECT(5)},
+     {1, "M_ENEM",   MN_Enemy,       'e', "Enemies",            SETUP_MENU_RECT(6)},
++    {1, "",         M_BikeSettings, 'b', "Bike Mode",          SETUP_MENU_RECT(7), MF_OPTLUMP},
+ };
+ 
+ /////////////////////////////
+@@ -2244,8 +2247,8 @@ static menuitem_t Generic_Setup[] = {
+ // with the main Setup screen.
+ 
+ static menu_t SetupDef = {
+-    ss_comp + 1,   // number of Setup Menu items (Key Bindings, etc.)
+-    &MainDef,      // menu to return to when BACKSPACE is hit on this menu
++    arrlen(SetupMenu), // number of Setup Menu items (Key Bindings, etc.)
++    &MainDef,          // menu to return to when BACKSPACE is hit on this menu
+     SetupMenu,     // definition of items to show on the Setup Screen
+     M_DrawSetup,   // program that draws the Setup Screen
+     60, M_Y_SETUP, // x,y position of the skull (modified when the skull is
+@@ -2411,6 +2414,165 @@ static void M_Setup(int choice)
+     SetNextMenu(&SetupDef);
+ }
+ 
++//
++// Startup Play Mode Selector & Bike Settings Menu
++//
++
++#define M_X_PLAYMODE 96
++#define M_Y_PLAYMODE 66
++#define PLAYMODE_RECT(n) \
++    {M_X_PLAYMODE, M_Y_PLAYMODE + (n) * LINEHEIGHT, 160, LINEHEIGHT}
++
++static menuitem_t PlayModeMenu[] = {
++    {1, "", M_SelectRegularMode,     'r', NULL, PLAYMODE_RECT(0)},
++    {1, "", M_SelectBikeMode,        'b', NULL, PLAYMODE_RECT(1)},
++    {1, "", M_BikeSettingsFromStart, 's', NULL, PLAYMODE_RECT(2)},
++};
++
++static menu_t PlayModeDef = {
++    arrlen(PlayModeMenu),
++    &MainDef,
++    PlayModeMenu,
++    M_DrawPlayMode,
++    M_X_PLAYMODE,
++    M_Y_PLAYMODE,
++    0
++};
++
++#define M_X_BIKE 52
++#define M_Y_BIKE 30
++#define BIKE_RECT(n) \
++    {M_X_BIKE, M_Y_BIKE + (n) * LINEHEIGHT, 240, LINEHEIGHT}
++
++static menuitem_t BikeMenu[] = {
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(0)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(1)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(2)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(3)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(4)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(5)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(6)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(7)},
++    {2, "", M_BikeOption, 0, NULL, BIKE_RECT(8)},
++};
++
++static menu_t BikeDef = {
++    arrlen(BikeMenu),
++    &SetupDef,
++    BikeMenu,
++    M_DrawBikeSettings,
++    M_X_BIKE,
++    M_Y_BIKE,
++    0
++};
++
++static void M_SelectRegularMode(int choice)
++{
++    (void)choice;
++    G_BikeSetEnabled(false);
++    M_StartSound(sfx_swtchx);
++    SetNextMenu(&MainDef);
++}
++
++static void M_SelectBikeMode(int choice)
++{
++    (void)choice;
++    G_BikeSetEnabled(true);
++    M_StartSound(sfx_swtchx);
++    SetNextMenu(&MainDef);
++}
++
++static void M_BikeSettingsFromStart(int choice)
++{
++    (void)choice;
++    options_active = false;
++    BikeDef.prevMenu = &PlayModeDef;
++    SetNextMenu(&BikeDef);
++}
++
++static void M_BikeSettings(int choice)
++{
++    (void)choice;
++    options_active = false;
++    BikeDef.prevMenu = &SetupDef;
++    SetNextMenu(&BikeDef);
++}
++
++static void M_BikeOption(int choice)
++{
++    int dir = (choice == CHOICE_LEFT) ? -1 : 1;
++    G_BikeAdjustOption(itemOn, dir);
++}
++
++static void M_DrawPlayMode(void)
++{
++    const char *title = "PLAY MODE";
++    MN_DrawString((SCREENWIDTH - MN_GetPixelWidth(title)) / 2, 34, CR_GOLD,
++                  title);
++
++    const char *labels[3] = {
++        "REGULAR DOOM",
++        "BIKE MODE",
++        "BIKE SETTINGS"
++    };
++    const int colors[3] = {CR_GRAY, CR_GREEN, CR_GOLD};
++
++    for (int i = 0; i < 3; i++)
++    {
++        const int y = M_Y_PLAYMODE + i * LINEHEIGHT;
++        MN_DrawString(M_X_PLAYMODE, y,
++                      i == itemOn ? CR_GOLD : colors[i], labels[i]);
++    }
++
++    char sensor[48];
++    M_snprintf(sensor, sizeof(sensor), "SENSOR: %d RPM (L%d)",
++               (int)(G_BikeGetRpm() + 0.5), G_BikeGetTier());
++    MN_DrawString((SCREENWIDTH - MN_GetPixelWidth(sensor)) / 2, 134,
++                  G_BikeGetRpm() > 0.0 ? CR_GREEN : CR_GRAY, sensor);
++
++    const char *hint = "IN-GAME: X (PAD) / B (KEY) SWITCHES MODE";
++    MN_DrawString((SCREENWIDTH - MN_GetPixelWidth(hint)) / 2, 152, CR_GRAY,
++                  hint);
++}
++
++static void M_DrawBikeSettings(void)
++{
++    const char *title = "BIKE SETTINGS";
++    MN_DrawString((SCREENWIDTH - MN_GetPixelWidth(title)) / 2, 10, CR_GOLD,
++                  title);
++
++    const int n = G_BikeGetNumOptions();
++    for (int i = 0; i < n; i++)
++    {
++        const int y = M_Y_BIKE + i * LINEHEIGHT;
++        const char *label = G_BikeGetOptionLabel(i);
++        const char *val = G_BikeGetOptionValue(i);
++        const int lbl_cr = (i == itemOn) ? CR_GOLD : CR_GRAY;
++        const int val_cr = (i == itemOn) ? CR_GREEN : CR_GOLD;
++
++        MN_DrawString(M_X_BIKE, y, lbl_cr, label);
++        MN_DrawString(M_X_BIKE + 128, y, val_cr, val);
++    }
++
++    char footer[64];
++    M_snprintf(footer, sizeof(footer), "%d RPM (L%d) | X / B: SWITCH MODE",
++               (int)(G_BikeGetRpm() + 0.5), G_BikeGetTier());
++    MN_DrawString((SCREENWIDTH - MN_GetPixelWidth(footer)) / 2, 184,
++                  G_BikeGetRpm() > 0.0 ? CR_GREEN : CR_GRAY, footer);
++}
++
++void MN_ShowStartupModeMenu(void)
++{
++    if (netgame || demoplayback || demorecording)
++    {
++        return;
++    }
++
++    MN_StartControlPanel();
++    PlayModeDef.lastOn = G_BikeIsEnabled() ? 1 : 0;
++    SetNextMenu(&PlayModeDef);
++}
++
+ //
+ // M_ClearMenus
+ //
+diff --git a/src/mn_menu.h b/src/mn_menu.h
+index bd8f3036..ad0b26aa 100644
+--- a/src/mn_menu.h
++++ b/src/mn_menu.h
+@@ -108,6 +108,7 @@ void MN_DrawString(int cx, int cy, int color, const char *ch);
+ void M_StartSound(int sound_id);
+ 
+ void MN_BindMenuVariables(void);
++void MN_ShowStartupModeMenu(void);
+ 
+ #endif
+ 
+diff --git a/src/p_pspr.c b/src/p_pspr.c
+index 7fcaa27b..07fa303f 100644
+--- a/src/p_pspr.c
++++ b/src/p_pspr.c
+@@ -23,6 +23,7 @@
+ #include "d_player.h"
+ #include "deh_misc.h"
+ #include "doomstat.h"
++#include "g_bike.h"
+ #include "g_nextweapon.h"
+ #include "i_input.h"
+ #include "i_printf.h"
+@@ -920,6 +921,11 @@ void A_FirePlasma(player_t *player, pspdef_t *psp)
+   // killough 7/11/98: emulate Doom's beta version, which alternated fireballs
+   P_SpawnPlayerMissile(player->mo, beta_emulation ?
+ 		       player->refire&1 ? MT_PLASMA2 : MT_PLASMA1 : MT_PLASMA);
++
++  if (!demorecording && !demoplayback && !netgame)
++  {
++    psp->tics += G_BikeFireDelayTics();
++  }
+ }
+ 
+ //
+@@ -1115,6 +1121,11 @@ void A_FireCGun(player_t *player, pspdef_t *psp)
+   P_BulletSlope(player->mo);
+ 
+   P_GunShot(player->mo, !player->refire);
++
++  if (!demorecording && !demoplayback && !netgame)
++  {
++    psp->tics += G_BikeFireDelayTics();
++  }
+ }
+ 
+ void A_Light0(player_t *player, pspdef_t *psp)
+diff --git a/src/p_user.c b/src/p_user.c
+index 2f45b0fd..10e5a460 100644
+--- a/src/p_user.c
++++ b/src/p_user.c
+@@ -27,6 +27,7 @@
+ #include "doomdef.h"
+ #include "doomstat.h"
+ #include "doomtype.h"
++#include "g_bike.h"
+ #include "g_game.h"
+ #include "g_nextweapon.h"
+ #include "info.h"
+@@ -211,8 +212,12 @@ void P_MovePlayer (player_t* player)
+   // ice, because the player still "works just as hard" to move, while the
+   // thrust applied to the movement varies with 'movefactor'.
+ 
++  int speed_pct = G_BikeSpeedPercent();
++  int fwd = (cmd->forwardmove * speed_pct) / 100;
++  int side = (cmd->sidemove * speed_pct) / 100;
++
+   if ((!demo_compatibility && demo_version < DV_MBF) ||
+-      cmd->forwardmove | cmd->sidemove) // killough 10/98
++      fwd | side) // killough 10/98
+     {
+       if (onground || mo->flags & MF_BOUNCES) // killough 8/9/98
+ 	{
+@@ -225,21 +230,21 @@ void P_MovePlayer (player_t* player)
+ 	  int bobfactor =
+ 	    friction < ORIG_FRICTION ? movefactor : ORIG_FRICTION_FACTOR;
+ 
+-	  if (cmd->forwardmove)
++	  if (fwd)
+ 	    {
+-	      P_Bob(player,mo->angle,cmd->forwardmove*bobfactor);
+-	      P_Thrust(player,mo->angle,cmd->forwardmove*movefactor);
++	      P_Bob(player,mo->angle,fwd*bobfactor);
++	      P_Thrust(player,mo->angle,fwd*movefactor);
+ 	    }
+ 
+-	  if (cmd->sidemove)
++	  if (side)
+ 	    {
+-	      P_Bob(player,mo->angle-ANG90,cmd->sidemove*bobfactor);
+-	      P_Thrust(player,mo->angle-ANG90,cmd->sidemove*movefactor);
++	      P_Bob(player,mo->angle-ANG90,side*bobfactor);
++	      P_Thrust(player,mo->angle-ANG90,side*movefactor);
+ 	    }
+ 	}
+       // Add (cmd-> forwardmove || cmd-> sidemove) check to prevent the players
+       // always in S_PLAY_RUN1 animation in complevel Boom.
+-      if ((cmd->forwardmove || cmd->sidemove) &&
++      if ((fwd || side) &&
+           (mo->state == states+S_PLAY))
+ 	P_SetMobjState(mo,S_PLAY_RUN1);
+     }
+diff --git a/src/st_stuff.c b/src/st_stuff.c
+index 4ba325b4..27b4d87d 100644
+--- a/src/st_stuff.c
++++ b/src/st_stuff.c
+@@ -32,6 +32,7 @@
+ #include "doomdef.h"
+ #include "doomstat.h"
+ #include "doomtype.h"
++#include "g_bike.h"
+ #include "g_game.h"
+ #include "g_umapinfo.h"
+ #include "hu_command.h"
+@@ -1913,6 +1914,10 @@ static void DrawElem(int x1, int y1, int *x2, int *y2, boolean dry,
+             {
+                 break;
+             }
++            if (elem == st_msg_elem)
++            {
++                y1 += G_BikeHudOffsetY();
++            }
+             DrawWidget(x1, y1, x2, y2, dry, elem);
+             break;
+ 
+@@ -2191,7 +2196,8 @@ static void DrawCenteredMessage(void)
+ {
+     if (message_centered && st_msg_elem)
+     {
+-        DrawWidget(SCREENWIDTH / 2, 0, NULL, NULL, false, st_msg_elem);
++        DrawWidget(SCREENWIDTH / 2, G_BikeHudOffsetY(), NULL, NULL, false,
++                   st_msg_elem);
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
